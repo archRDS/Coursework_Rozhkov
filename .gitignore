@@ -1,0 +1,9 @@
+/build*/
+/out/
+/data/
+/runtime/
+/keys/
+*.sqlite3*
+*.enc
+*.part
+*.key

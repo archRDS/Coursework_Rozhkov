@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>SS — Secure Storage</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main id="guest" class="auth-shell" hidden>
+    <div class="auth-content">
+      <header class="auth-brand">
+        <h1 class="wordmark">SS</h1>
+        <p>Secure Storage</p>
+      </header>
+
+      <div class="auth-card">
+        <section id="signIn" aria-labelledby="signInTitle">
+          <h2 id="signInTitle">Вход</h2>
+          <form id="login" class="auth-form">
+            <label>Логин <input name="login" autocomplete="username" required maxlength="64"></label>
+            <label>Пароль <input name="password" type="password" autocomplete="current-password" required></label>
+            <button class="primary">Войти</button>
+          </form>
+          <div class="auth-choice">
+            <span>Нет аккаунта?</span>
+            <button id="showRegister" type="button">Зарегистрироваться</button>
+          </div>
+        </section>
+
+        <section id="signUp" aria-labelledby="signUpTitle" hidden>
+          <h2 id="signUpTitle">Регистрация</h2>
+          <form id="register" class="auth-form">
+            <label>Логин <input name="login" autocomplete="username" required minlength="3" maxlength="64"></label>
+            <label>Пароль
+              <input name="password" type="password" autocomplete="new-password" required minlength="12"
+                     aria-describedby="passwordHint">
+            </label>
+            <span id="passwordHint" class="field-hint">Минимум 12 символов</span>
+            <button class="primary">Создать аккаунт</button>
+          </form>
+          <div class="auth-choice">
+            <button id="showLogin" type="button">Вернуться ко входу</button>
+          </div>
+        </section>
+        <p id="authMessage" class="message" role="status" aria-live="polite"></p>
+      </div>
+    </div>
+  </main>
+
+  <div id="account" class="workspace" hidden>
+    <aside class="sidebar" aria-label="Боковая панель">
+      <div class="sidebar-brand">
+        <span class="sidebar-mark" aria-hidden="true">SS</span>
+        <strong>Secure Storage</strong>
+      </div>
+      <nav class="navigation" aria-label="Разделы хранилища">
+        <button class="nav-item" type="button" data-panel="filesPanel" aria-controls="filesPanel" aria-current="page">Мои файлы</button>
+        <button class="nav-item" type="button" data-panel="registryPanel" aria-controls="registryPanel">Реестр проверок</button>
+        <button class="nav-item" type="button" data-panel="auditPanel" aria-controls="auditPanel">Журнал событий</button>
+      </nav>
+      <div class="sidebar-account">
+        <div class="avatar" id="avatar" aria-hidden="true"></div>
+        <strong id="user"></strong>
+        <button id="logout" type="button">Выйти</button>
+      </div>
+    </aside>
+
+    <main class="workspace-main">
+      <p id="message" class="message" role="status" aria-live="polite"></p>
+
+      <section id="filesPanel" class="panel" aria-labelledby="filesTitle">
+        <header class="page-heading"><h1 id="filesTitle" tabindex="-1">Мои файлы</h1></header>
+        <div class="surface upload-card">
+          <div>
+            <h2>Загрузка файла</h2>
+            <p>До 100 МиБ на файл</p>
+          </div>
+          <form id="upload" class="file-picker">
+            <div class="file-select">
+              <label for="uploadFile">Выберите файл</label>
+              <input id="uploadFile" name="file" type="file" required>
+            </div>
+            <button class="primary">Загрузить</button>
+          </form>
+        </div>
+        <section class="surface" aria-labelledby="fileListTitle">
+          <header class="surface-heading">
+            <h2 id="fileListTitle">Список файлов</h2>
+            <button id="verifyAll" type="button">Проверить все</button>
+          </header>
+          <form id="filter" class="filter-grid">
+            <label>Поиск по имени <input name="q" type="search" maxlength="128" placeholder="Введите имя файла"></label>
+            <label>Состояние <select name="state" class="statuses"></select></label>
+            <label>Порядок
+              <select name="sort">
+                <option value="newest">Сначала новые</option>
+                <option value="oldest">Сначала старые</option>
+                <option value="name">Имя по возрастанию</option>
+                <option value="name-desc">Имя по убыванию</option>
+                <option value="size">Размер по возрастанию</option>
+                <option value="size-desc">Размер по убыванию</option>
+              </select>
+            </label>
+            <label>Загружено с <input name="after" type="date"></label>
+            <label>Загружено по <input name="before" type="date"></label>
+            <button>Применить</button>
+          </form>
+          <div id="files" class="data-view" role="region" aria-label="Загруженные файлы"></div>
+          <div class="pagination">
+            <button id="filePrev" type="button" hidden>Назад</button>
+            <button id="fileNext" type="button" hidden>Далее</button>
+          </div>
+        </section>
+      </section>
+
+      <section id="registryPanel" class="panel" aria-labelledby="registryTitle" hidden>
+        <header class="page-heading">
+          <h1 id="registryTitle" tabindex="-1">Реестр проверок</h1>
+          <p>Сохраняйте результаты проверок из списка файлов и выгружайте их в бинарный отчёт.</p>
+        </header>
+        <div class="surface">
+          <form id="registryFilter" class="filter-grid">
+            <label>Состояние <select name="state" class="statuses"></select></label>
+            <label>Источник
+              <select name="report">
+                <option value="0">Реестр</option>
+                <option value="1">Последний отчёт</option>
+              </select>
+            </label>
+            <label>Порядок
+              <select name="sort"><option value="newest">Сначала новые</option><option value="oldest">Сначала старые</option></select>
+            </label>
+            <button>Применить</button>
+          </form>
+          <form id="findCheck" class="toolbar">
+            <label>Идентификатор записи <input name="id" maxlength="36" required></label>
+            <button>Найти в реестре</button>
+          </form>
+          <div class="toolbar report-actions">
+            <button id="report" class="primary" type="button">Сформировать отчёт</button>
+            <a class="button" href="/api/report" target="_blank" rel="noopener">Скачать отчёт</a>
+          </div>
+          <div id="registry" class="data-view" role="region" aria-label="Записи реестра"></div>
+          <div class="pagination">
+            <button id="registryPrev" type="button" hidden>Назад</button>
+            <button id="registryNext" type="button" hidden>Далее</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="auditPanel" class="panel" aria-labelledby="auditTitle" hidden>
+        <header class="page-heading"><h1 id="auditTitle" tabindex="-1">Журнал событий</h1></header>
+        <div class="surface">
+          <header class="surface-heading">
+            <h2>События аккаунта</h2>
+            <button id="audit" type="button">Обновить</button>
+          </header>
+          <div id="events" class="data-view" role="region" aria-label="События аккаунта"></div>
+          <div class="pagination">
+            <button id="auditPrev" type="button" hidden>Назад</button>
+            <button id="auditNext" type="button" hidden>Далее</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>
