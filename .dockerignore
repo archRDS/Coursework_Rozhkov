@@ -1,0 +1,10 @@
+**
+!Dockerfile
+!CMakeLists.txt
+!.queries.sql
+!src/
+!src/**
+!web/
+!web/**
+!deploy/
+!deploy/serve.sh

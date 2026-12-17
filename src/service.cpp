@@ -4,29 +4,33 @@
 #include <chrono>
 #include <iostream>
 
-namespace ss {
-namespace {
-constexpr std::string_view fields =
-    "id,owner,name,size,created,state,integrity,checked,verified,digest,wrap_nonce,wrapped_key,wrap_tag,original_name";
-constexpr std::int64_t max_objects = 1000;
-fs::path prepare(const fs::path& p) {
-    auto path = fs::absolute(p).lexically_normal();
+using namespace std;
+
+constexpr int64_t max_objects = 1000;
+
+// Проверяет путь и создаёт закрытый каталог данных.
+static filesystem::path prepare(const filesystem::path& p) {
+    auto path = filesystem::absolute(p).lexically_normal();
     private_directory(path);
-    if (fs::weakly_canonical(path) != path)
+    if (filesystem::weakly_canonical(path) != path)
         throw Error(500, "Путь к каталогу данных содержит ссылку");
     return path;
 }
-void validate_key_location(const fs::path& root, const fs::path& key) {
-    if (fs::weakly_canonical(key.parent_path()) != key.parent_path())
+
+// Проверяет, что мастер-ключ находится вне каталога данных.
+static void validate_key_location(const filesystem::path& root, const filesystem::path& key) {
+    if (filesystem::weakly_canonical(key.parent_path()) != key.parent_path())
         throw Error(500, "Путь к ключу содержит ссылку");
     auto relative = key.lexically_relative(root);
     if (!relative.empty() && *relative.begin() != "..")
         throw Error(400, "Ключ должен находиться вне каталога данных");
 }
-Record record(Statement& s, bool key = false) {
+
+// Собирает сведения о файле из строки запроса.
+static Record record(Statement& s, bool key = false) {
     Record r;
     r.id = s.bytes<16>(0); r.owner = s.bytes<16>(1); r.name = s.text(2);
-    r.size = static_cast<std::uint64_t>(s.integer(3)); r.created = s.integer(4);
+    r.size = static_cast<uint64_t>(s.integer(3)); r.created = s.integer(4);
     r.state = s.text(5); r.integrity = s.text(6); r.checked = s.integer(7); r.verified = s.integer(8);
     r.original_name = s.text(13);
     if (key) {
@@ -35,8 +39,26 @@ Record record(Statement& s, bool key = false) {
     }
     return r;
 }
-void credentials(std::string& login, std::string_view password) {
-    if (login.size() < 3 || login.size() > 64 || !std::ranges::all_of(login, [](unsigned char c) {
+
+// Проверяет, что запрошенный порядок сортировки допустим.
+static bool valid_sort(string_view order) {
+    constexpr string_view allowed[] = {"newest","oldest","name","name-desc","size","size-desc"};
+    return ranges::find(allowed, order) != end(allowed);
+}
+
+// Проверяет отдельную часть имени пользователя.
+static void validate_name_part(string_view value) {
+    if (value.empty()) return;
+    if (value.size() > 128 || !valid_utf8(value) ||
+        !ranges::all_of(value, [](unsigned char c) {
+            return c >= 128 || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                   c == '-' || c == '\'';
+        })) throw Error(400, "Фамилию, имя и отчество указывают отдельно");
+}
+
+// Проверяет пароль и приводит логин к нижнему регистру.
+static void credentials(string& login, string_view password) {
+    if (login.size() < 3 || login.size() > 64 || !ranges::all_of(login, [](unsigned char c) {
         return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
                (c >= 'A' && c <= 'Z') || c == '_' || c == '-' || c == '.';
     })) throw Error(400, "Логин: 3–64 латинских символа, цифры, точка, дефис или подчёркивание");
@@ -44,128 +66,167 @@ void credentials(std::string& login, std::string_view password) {
     if (password.size() < 12 || password.size() > 128 || password.find('\0') != password.npos ||
         !valid_utf8(password)) throw Error(400, "Пароль должен занимать от 12 до 128 байт");
 }
-std::string password_hash(std::string_view password) {
-    std::array<char,crypto_pwhash_STRBYTES> hash{};
+
+// Вычисляет хеш пароля с помощью Argon2id.
+static string password_hash(string_view password) {
+    array<char,crypto_pwhash_STRBYTES> hash{};
     if (crypto_pwhash_str_alg(hash.data(), password.data(), password.size(),
         crypto_pwhash_OPSLIMIT_INTERACTIVE, crypto_pwhash_MEMLIMIT_INTERACTIVE,
         crypto_pwhash_ALG_ARGON2ID13) != 0) throw Error(503, "Сервис проверки пароля занят");
     return hash.data();
 }
+
+// Ограничивает число одновременных проверок пароля.
 struct PasswordSlot {
-    std::counting_semaphore<2>& semaphore;
-    explicit PasswordSlot(std::counting_semaphore<2>& s) : semaphore(s) {
+    counting_semaphore<2>& semaphore;
+
+    // Занимает место для операции с паролем.
+    explicit PasswordSlot(counting_semaphore<2>& s) : semaphore(s) {
         if (!s.try_acquire()) throw Error(429, "Слишком много запросов входа");
     }
+
+    // Освобождает место для следующей операции.
     ~PasswordSlot() { semaphore.release(); }
 };
-bool token_ok(std::string_view token) {
+
+// Проверяет формат токена сессии.
+static bool token_ok(string_view token) {
     Bytes<32> ignored{};
     return from_hex(token, ignored.data(), ignored.size());
 }
-std::string csrf(std::string_view token) { return hex(sha256("SecureStorage CSRF v1:" + std::string(token))); }
-}
-void Service::initialize(const fs::path& data, const fs::path& key_path) {
+
+// Вычисляет токен CSRF из токена сессии.
+static string csrf(string_view token) { return to_hex(sha256("SecureStorage CSRF v1:" + string(token))); }
+
+// Создаёт новую базу хранилища и мастер-ключ.
+void Service::initialize(const filesystem::path& data, const filesystem::path& key_path, const filesystem::path& query_file) {
     auto root = prepare(data);
-    auto key = fs::absolute(key_path).lexically_normal();
+    auto key = filesystem::absolute(key_path).lexically_normal();
     private_directory(key.parent_path());
     validate_key_location(root, key);
     ProcessLock lock(root / "instance.lock");
-    if (fs::exists(root / "meta.sqlite3")) throw Error(409, "Хранилище уже инициализировано");
+    if (filesystem::exists(root / "meta.sqlite3") || filesystem::exists(root / "objects"))
+        throw Error(409, "Каталог уже содержит хранилище. Для SQLite используйте перенос в PostgreSQL");
+    Db db(query_file);
+    if (db.initialized()) throw Error(409, "Эта база PostgreSQL уже содержит хранилище");
     Crypto::init_key(key);
     Crypto crypto(key);
-    Db db(root / "meta.sqlite3", crypto.fingerprint(), true);
     sync_directory(root);
+    db.initialize(crypto.fingerprint());
 }
-Service::Service(const fs::path& data, const fs::path& key)
+
+// Открывает хранилище и устраняет следы прерванных операций.
+Service::Service(const filesystem::path& data, const filesystem::path& key, const filesystem::path& query_file)
     : root_(prepare(data)), objects_(root_/"objects"), scratch_(root_/"scratch"),
       lock_(root_/"instance.lock"), crypto_([&] {
-          auto path = fs::absolute(key).lexically_normal();
+          auto path = filesystem::absolute(key).lexically_normal();
           validate_key_location(root_, path);
           return path;
       }()),
-      db_(root_/"meta.sqlite3", crypto_.fingerprint(), false), registry_(root_/"registry") {
+      db_(query_file), registry_([&] {
+          db_.verify_key(crypto_.fingerprint());
+          return root_/"registry";
+      }()) {
     private_directory(objects_);
     private_directory(scratch_);
     private_directory(root_/"quarantine");
     if (sodium_init() < 0) throw Error(500, "Не удалось инициализировать libsodium");
     Bytes<32> dummy{};
     random_bytes(dummy);
-    dummy_hash_ = password_hash(hex(dummy));
+    dummy_hash_ = password_hash(to_hex(dummy));
     reconcile();
 }
-fs::path Service::object(const Id& id, bool staged) const {
+
+// Строит путь к зашифрованному файлу или его черновику.
+filesystem::path Service::object(const Id& id, bool staged) const {
     return objects_/(uuid(id)+(staged ? ".part" : ".enc"));
 }
-void Service::audit(const Id* owner, const Id* file, std::string_view event, std::string_view outcome) {
-    auto sql = db_.query("INSERT INTO audit(owner,file,event,outcome,created) VALUES(?1,?2,?3,?4,?5)");
+
+// Записывает действие пользователя в журнал.
+void Service::audit(const Id* owner, const Id* file, string_view event, string_view outcome) {
+    auto sql = db_.query("audit_add");
     if (owner) sql.bind(1,*owner); else sql.null(1);
     if (file) sql.bind(2,*file); else sql.null(2);
     sql.bind(3,event); sql.bind(4,outcome); sql.bind(5,now()); sql.run();
-    db_.exec("DELETE FROM audit WHERE seq <= (SELECT MAX(seq) - 10000 FROM audit)");
+    db_.exec("audit_trim");
 }
+
+// Убирает временные файлы и завершает прерванные операции.
 void Service::reconcile() {
-    std::vector<std::pair<Id,std::string>> pending;
-    auto query = db_.query("SELECT id,state FROM files WHERE state <> 'READY'");
+    vector<pair<Id,string>> pending;
+    auto query = db_.query("files_unfinished");
     while (query.row()) pending.emplace_back(query.bytes<16>(0),query.text(1));
     for (const auto& [id,state] : pending) {
         erase_file(object(id,true));
         erase_file(object(id));
-        db_.run("DELETE FROM files WHERE id=? AND state<>'READY'", id);
+        db_.run("file_discard_unfinished", id);
         audit(nullptr, &id, "RECOVERY", state);
     }
-    for (const auto& item : fs::directory_iterator(objects_)) {
+    for (const auto& item : filesystem::directory_iterator(objects_)) {
         auto extension = item.path().extension();
         if (extension == ".part") { erase_file(item.path()); continue; }
         if (extension != ".enc") continue;
-        std::optional<Id> id;
+        optional<Id> id;
         try { id = parse_uuid(item.path().stem().string()); } catch (const Error&) {}
-        if (id && db_.query("SELECT 1 FROM files WHERE id=? AND state='READY'", *id).row()) continue;
+        if (id && db_.query("file_ready", *id).row()) continue;
         auto target = root_/"quarantine"/(uuid(random_id())+".enc");
-        std::error_code ec;
-        fs::rename(item.path(),target,ec);
+        error_code ec;
+        filesystem::rename(item.path(),target,ec);
         if (ec) throw Error(500,"Не удалось изолировать осиротевший файл");
         sync_directory(objects_); sync_directory(target.parent_path());
     }
-    for (const auto& item : fs::directory_iterator(root_/"registry"))
+    for (const auto& item : filesystem::directory_iterator(root_/"registry"))
         if (item.path().extension() == ".part") erase_file(item.path());
-    for (const auto& item : fs::directory_iterator(scratch_))
+    for (const auto& item : filesystem::directory_iterator(scratch_))
         if (item.path().extension() == ".tmp" || item.path().filename().string().starts_with("download-"))
             erase_file(item.path());
-    db_.run("DELETE FROM sessions WHERE expires<=?", now());
+    db_.run("sessions_expire", now());
 }
-void Service::limit_auth(std::string_view name, bool registration) {
+
+// Ограничивает число попыток входа и регистрации.
+void Service::limit_auth(string_view name, bool registration) {
     const auto minute = now()/60;
     if (minute_ != minute) { attempts_.clear(); minute_ = minute; }
     const auto global = registration ? "register" : "login";
-    auto key = std::string(global)+":"+std::string(name);
+    auto key = string(global)+":"+string(name);
     if (attempts_[global] >= 30 || attempts_[key] >= 6)
         throw Error(429, "Слишком много попыток, повторите через минуту");
     ++attempts_[global]; ++attempts_[key];
 }
-void Service::register_user(std::string login, std::string_view password) {
+
+// Создаёт учётную запись и сохраняет отдельные части имени.
+void Service::register_user(string login, string_view password, const PersonName& name) {
     credentials(login,password);
-    { std::lock_guard guard(mutex_); limit_auth(login,true); }
+    validate_name_part(name.surname);
+    validate_name_part(name.given_name);
+    validate_name_part(name.patronymic);
+    { lock_guard guard(mutex_); limit_auth(login,true); }
     PasswordSlot slot(passwords_);
     const auto hash = password_hash(password);
-    std::lock_guard guard(mutex_);
-    if (db_.query("SELECT 1 FROM users WHERE login=?", login).row())
+    lock_guard guard(mutex_);
+    if (db_.query("user_exists", login).row())
         throw Error(409, "Логин уже занят");
-    if (db_.query("SELECT id FROM users LIMIT 1 OFFSET 9999").row())
+    if (db_.query("users_limit_reached").row())
         throw Error(422, "Лимит учётных записей");
     auto id = random_id();
     Transaction tx(db_);
-    db_.run("INSERT INTO users VALUES(?,?,?,?)",id,login,hash,now());
+    db_.run("user_add",id,login,hash,now());
+    if (!name.surname.empty()) db_.run("user_add_surname",id,name.surname);
+    if (!name.given_name.empty()) db_.run("user_add_given_name",id,name.given_name);
+    if (!name.patronymic.empty()) db_.run("user_add_patronymic",id,name.patronymic);
     audit(&id,nullptr,"REGISTER","OK");
     tx.commit();
 }
-Session Service::login(std::string login, std::string_view password, std::string_view previous) {
+
+// Проверяет пароль и выдаёт новый токен сессии.
+Session Service::login(string login, string_view password, string_view previous) {
     credentials(login,password);
-    std::optional<Id> id;
-    std::string hash = dummy_hash_;
+    optional<Id> id;
+    string hash = dummy_hash_;
     {
-        std::lock_guard guard(mutex_);
+        lock_guard guard(mutex_);
         limit_auth(login,false);
-        auto statement = db_.query("SELECT id,password_hash FROM users WHERE login=?",login);
+        auto statement = db_.query("user_credentials",login);
         if (statement.row()) { id = statement.bytes<16>(0); hash = statement.text(1); }
     }
     PasswordSlot slot(passwords_);
@@ -175,65 +236,76 @@ Session Service::login(std::string login, std::string_view password, std::string
                                       crypto_pwhash_MEMLIMIT_INTERACTIVE) == 0;
     const auto valid = crypto_pwhash_str_verify(good_parameters ? hash.c_str() : dummy_hash_.c_str(),
                                               password.data(), password.size()) == 0;
-    std::lock_guard guard(mutex_);
+    lock_guard guard(mutex_);
     if (!id || !valid || !good_parameters) {
         audit(id ? &*id : nullptr,nullptr,"LOGIN","DENIED");
         throw Error(401, "Неверный логин или пароль");
     }
     Bytes<32> raw{};
     random_bytes(raw);
-    auto token = hex(raw), protection = csrf(token);
+    auto token = to_hex(raw), protection = csrf(token);
     sodium_memzero(raw.data(),raw.size());
     Transaction tx(db_);
-    db_.run("DELETE FROM sessions WHERE expires<=?", now());
-    if (token_ok(previous)) db_.run("DELETE FROM sessions WHERE token=?",sha256(previous));
-    db_.run("DELETE FROM sessions WHERE token IN (SELECT token FROM sessions WHERE owner=? "
-            "ORDER BY expires DESC,token LIMIT -1 OFFSET 7)", *id);
-    db_.run("INSERT INTO sessions VALUES(?,?,?,?)",sha256(token),*id,sha256(protection),now()+8*3600);
+    db_.run("sessions_expire", now());
+    if (token_ok(previous)) db_.run("session_delete",sha256(previous));
+    db_.run("sessions_trim", *id);
+    db_.run("session_add",sha256(token),*id,sha256(protection),now()+8*3600);
     audit(&*id,nullptr,"LOGIN","OK");
     tx.commit();
-    return {{*id,std::move(login),std::move(protection)},std::move(token)};
+    return {{*id,move(login),move(protection)},move(token)};
 }
-Identity Service::authenticate(std::string_view token) {
+
+// Находит действующую сессию по токену.
+Identity Service::authenticate(string_view token) {
     if (!token_ok(token)) throw Error(401,"Требуется вход");
-    std::lock_guard guard(mutex_);
-    auto s = db_.query("SELECT users.id,users.login,sessions.csrf FROM sessions JOIN users "
-        "ON users.id=sessions.owner WHERE token=? AND expires>?",sha256(token),now());
+    lock_guard guard(mutex_);
+    auto s = db_.query("session_identity",sha256(token),now());
     if (!s.row()) throw Error(401,"Сессия истекла");
     auto protection = csrf(token);
-    if (!equal(s.bytes<32>(2),sha256(protection))) throw Error(401,"Сессия повреждена");
-    return {s.bytes<16>(0),s.text(1),std::move(protection)};
+    if (!same_bytes(s.bytes<32>(2),sha256(protection))) throw Error(401,"Сессия повреждена");
+    return {s.bytes<16>(0),s.text(1),move(protection)};
 }
-void Service::logout(std::string_view token, const Id& owner) {
-    std::lock_guard guard(mutex_);
+
+// Завершает сессию пользователя.
+void Service::logout(string_view token, const Id& owner) {
+    lock_guard guard(mutex_);
     Transaction tx(db_);
-    db_.run("DELETE FROM sessions WHERE token=? AND owner=?",sha256(token),owner);
+    db_.run("session_delete_for_owner",sha256(token),owner);
     audit(&owner,nullptr,"LOGOUT","OK");
     tx.commit();
 }
+
+// Ищет файл только среди файлов владельца.
 Record Service::owned(const Id& owner, const Id& id) {
-    auto stmt = db_.query("SELECT "+std::string(fields)+" FROM files WHERE id=? AND owner=? AND state='READY'",
+    auto stmt = db_.query("file_by_owner",
                           id,owner);
     if (stmt.row()) return record(stmt,true);
     audit(&owner,&id,"ACCESS","NOT_FOUND_OR_DENIED");
     throw Error(404, "Файл не найден");
 }
-Record Service::upload(const Id& owner, std::string name, std::string_view data) {
+
+// Проверяет квоту, шифрует файл и сохраняет метаданные.
+Record Service::upload(const Id& owner, string name, string_view data) {
     validate_name(name);
     if (data.size() > max_file) throw Error(413,"Файл больше 100 МиБ");
-    std::lock_guard guard(mutex_);
+    lock_guard guard(mutex_);
     Record r;
-    r.id = random_id(); r.owner = owner; r.name = std::move(name); r.size = data.size();
+    r.id = random_id();
+    r.owner = owner;
+    r.name = move(name);
+    r.size = data.size();
     r.original_name = r.name;
-    r.created = now(); r.state = "READY"; r.integrity = "UNVERIFIED";
-    if (fs::space(root_).available < r.size + 64*MiB) throw Error(507,"Недостаточно места на диске");
+    r.created = now();
+    r.state = "READY";
+    r.integrity = "UNVERIFIED";
+    if (filesystem::space(root_).available < r.size + 64*MiB) throw Error(507,"Недостаточно места на диске");
     {
         Transaction tx(db_);
-        auto limits = db_.query("SELECT COALESCE(SUM(size),0),COUNT(*) FROM files WHERE owner=?", owner);
-        if (!limits.row() || static_cast<std::uint64_t>(limits.integer(0)) + r.size > user_quota ||
+        auto limits = db_.query("owner_file_quota", owner);
+        if (!limits.row() || static_cast<uint64_t>(limits.integer(0)) + r.size > user_quota ||
             limits.integer(1) >= max_objects) throw Error(422,"Превышена квота пользователя");
-        db_.run("INSERT INTO files(id,owner,name,original_name,size,created,state) VALUES(?,?,?,?,?,?,'PENDING')",
-                r.id,r.owner,r.name,r.original_name,static_cast<std::int64_t>(r.size),r.created);
+        db_.run("file_add_pending",
+                r.id,r.owner,r.name,r.original_name,static_cast<int64_t>(r.size),r.created);
         tx.commit();
     }
     auto stage = object(r.id,true), final = object(r.id);
@@ -244,57 +316,53 @@ Record Service::upload(const Id& owner, std::string name, std::string_view data)
         out.close();
         publish(stage,final);
         Transaction tx(db_);
-        db_.run("UPDATE files SET state='READY',digest=?,wrap_nonce=?,wrapped_key=?,wrap_tag=? WHERE id=?",
+        db_.run("file_confirm_upload",
                 r.digest,r.key.nonce,r.key.data,r.key.tag,r.id);
         audit(&owner,&r.id,"UPLOAD","OK");
         tx.commit();
     } catch (...) {
         try {
             erase_file(stage);
-            if (db_.query("SELECT 1 FROM files WHERE id=? AND state='PENDING'",r.id).row()) {
+            if (db_.query("file_pending",r.id).row()) {
                 erase_file(final);
-                db_.run("DELETE FROM files WHERE id=? AND state='PENDING'",r.id);
+                db_.run("file_discard_pending",r.id);
             }
             audit(&owner,&r.id,"UPLOAD","ERROR");
-        } catch (...) { std::cerr << "Ошибка очистки загрузки, восстановление при следующем запуске\n"; }
+        } catch (...) { cerr << "Ошибка очистки загрузки, восстановление при следующем запуске\n"; }
         throw;
     }
     return r;
 }
-std::vector<Record> Service::list(const Id& owner, const Listing& f) {
+
+// Возвращает страницу файлов владельца.
+vector<Record> Service::list(const Id& owner, const Listing& f) {
     if (f.name.size() > 255 || f.offset < 0 || f.offset > max_objects || f.after < 0 ||
         f.before < 0 || (f.before && f.before < f.after))
         throw Error(400,"Некорректный фильтр");
-    std::string_view order;
-    if (f.sort == "newest") order = "created DESC,id";
-    else if (f.sort == "oldest") order = "created,id";
-    else if (f.sort == "name") order = "name COLLATE NOCASE,id";
-    else if (f.sort == "name-desc") order = "name COLLATE NOCASE DESC,id";
-    else if (f.sort == "size") order = "size,id";
-    else if (f.sort == "size-desc") order = "size DESC,id";
-    else throw Error(400,"Неизвестная сортировка");
-    std::lock_guard guard(mutex_);
-    auto s = db_.query("SELECT "+std::string(fields)+" FROM files WHERE owner=?1 AND state='READY' "
-        "AND instr(lower(name),lower(?2))>0 AND (?3='' OR integrity=?3) AND created>=?4 "
-        "AND (?5=0 OR created<=?5) ORDER BY "+std::string(order)+" LIMIT 100 OFFSET ?6",
-        owner,f.name,f.integrity,f.after,f.before,f.offset);
-    std::vector<Record> result;
+    if (!valid_sort(f.sort)) throw Error(400,"Неизвестная сортировка");
+    lock_guard guard(mutex_);
+    auto s = db_.query("files_list", owner,f.name,f.integrity,f.after,f.before,f.offset,f.sort);
+    vector<Record> result;
     while (s.row()) result.push_back(record(s));
     return result;
 }
-Record Service::rename(const Id& owner, const Id& id, std::string name) {
+
+// Меняет отображаемое имя файла владельца.
+Record Service::rename(const Id& owner, const Id& id, string name) {
     validate_name(name);
-    std::lock_guard guard(mutex_);
+    lock_guard guard(mutex_);
     auto r = owned(owner,id);
     Transaction tx(db_);
-    db_.run("UPDATE files SET name=? WHERE id=? AND owner=?",name,id,owner);
+    db_.run("file_rename",name,id,owner);
     audit(&owner,&id,"RENAME","OK");
     tx.commit();
-    r.name = std::move(name);
+    r.name = move(name);
     return r;
 }
+
+// Проверяет целостность файла и обновляет его статус.
 Record Service::inspect(Record r, File* out) {
-    std::optional<File> in;
+    optional<File> in;
     try { in.emplace(File::open(object(r.id))); }
     catch (const Error& e) { r.integrity = e.status == 404 ? "MISSING" : "READ_ERROR"; }
     if (in) {
@@ -307,89 +375,115 @@ Record Service::inspect(Record r, File* out) {
     r.checked = now();
     if (r.integrity == "VERIFIED") r.verified = r.checked;
     Transaction tx(db_);
-    db_.run("UPDATE files SET integrity=?,checked=?,verified=? WHERE id=? AND owner=?",
+    db_.run("file_update_integrity",
             r.integrity,r.checked,r.verified,r.id,r.owner);
     audit(&r.owner,&r.id,"VERIFY",r.integrity);
     tx.commit();
     return r;
 }
+
+// Проверяет один файл владельца.
 Record Service::verify(const Id& owner, const Id& id) {
-    std::lock_guard guard(mutex_);
+    lock_guard guard(mutex_);
     return inspect(owned(owner,id),nullptr);
 }
-std::vector<Record> Service::verify_all(const Id& owner) {
-    std::lock_guard guard(mutex_);
-    auto s = db_.query("SELECT "+std::string(fields)+" FROM files WHERE owner=? AND state='READY' LIMIT 101",owner);
-    std::vector<Record> result;
-    std::uint64_t total = 0;
+
+// Проверяет файлы владельца в пределах лимита времени.
+vector<Record> Service::verify_all(const Id& owner) {
+    lock_guard guard(mutex_);
+    auto s = db_.query("files_for_verification",owner);
+    vector<Record> result;
+    uint64_t total = 0;
     while (s.row()) {
         result.push_back(record(s,true));
         total += result.back().size;
         if (result.size() > 100 || total > 500*MiB) throw Error(422,"Проверяйте файлы по отдельности");
     }
-    const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(30);
+    const auto deadline = chrono::steady_clock::now()+chrono::seconds(30);
     for (auto& r : result) {
-        if (std::chrono::steady_clock::now() > deadline) throw Error(503,"Время пакетной проверки истекло");
-        r = inspect(std::move(r),nullptr);
+        if (chrono::steady_clock::now() > deadline) throw Error(503,"Время пакетной проверки истекло");
+        r = inspect(move(r),nullptr);
     }
     return result;
 }
+
+// Проверяет файл и готовит его к скачиванию.
 Download Service::download(const Id& owner, const Id& id) {
-    std::lock_guard guard(mutex_);
+    lock_guard guard(mutex_);
     auto r = owned(owner,id);
-    if (fs::space(root_).available < r.size + 64*MiB) throw Error(507,"Недостаточно места на диске");
+    if (filesystem::space(root_).available < r.size + 64*MiB) throw Error(507,"Недостаточно места на диске");
     auto temp = File::scratch(scratch_);
-    r = inspect(std::move(r),&temp);
+    r = inspect(move(r),&temp);
     if (r.integrity != "VERIFIED") {
         audit(&owner,&id,"DOWNLOAD",r.integrity);
         throw Error(409,"Файл не прошёл проверку целостности");
     }
     audit(&owner,&id,"DOWNLOAD","VERIFIED");
-    return {std::move(r.name),r.size,std::move(temp)};
+    return {move(r.name),r.size,move(temp)};
 }
+
+// Удаляет файл владельца с диска и из базы.
 void Service::remove(const Id& owner, const Id& id) {
-    std::lock_guard guard(mutex_);
+    lock_guard guard(mutex_);
     owned(owner,id);
-    db_.run("UPDATE files SET state='DELETING' WHERE id=? AND owner=?",id,owner);
+    db_.run("file_mark_deleting",id,owner);
     erase_file(object(id));
     Transaction tx(db_);
-    db_.run("DELETE FROM files WHERE id=? AND owner=?",id,owner);
+    db_.run("file_delete",id,owner);
     audit(&owner,&id,"DELETE","OK");
     tx.commit();
 }
-std::vector<Audit> Service::audits(const Id& owner, std::int64_t offset) {
-    std::lock_guard guard(mutex_);
-    auto s = db_.query("SELECT event,outcome,created,COALESCE(length(file),0),file FROM audit "
-                       "WHERE owner=? ORDER BY seq DESC LIMIT 100 OFFSET ?",owner,offset);
-    std::vector<Audit> result;
+
+// Возвращает страницу журнала действий пользователя.
+vector<Audit> Service::audits(const Id& owner, int64_t offset) {
+    lock_guard guard(mutex_);
+    auto s = db_.query("audit_list",owner,offset);
+    vector<Audit> result;
     while (s.row()) result.push_back({s.text(0),s.text(1),s.integer(3) ? uuid(s.bytes<16>(4)) : "",s.integer(2)});
     return result;
 }
-CheckRecord Service::archive(const Id& owner, const Id& id, std::string note) {
-    std::lock_guard guard(mutex_);
-    return registry_.add(owner,owned(owner,id),std::move(note));
+
+// Добавляет последний результат проверки файла в реестр.
+CheckRecord Service::archive(const Id& owner, const Id& id, string note) {
+    lock_guard guard(mutex_);
+    return registry_.add(owner,owned(owner,id),move(note));
 }
-void Service::edit_check(const Id& owner, const Id& id, std::optional<std::string> note) {
-    std::lock_guard guard(mutex_);
-    registry_.edit(owner,id,std::move(note));
+
+// Изменяет примечание или удаляет запись реестра.
+void Service::edit_check(const Id& owner, const Id& id, optional<string> note) {
+    lock_guard guard(mutex_);
+    registry_.edit(owner,id,move(note));
 }
+
+// Находит запись в реестре владельца.
 CheckRecord Service::find_check(const Id& owner, const Id& id) {
-    std::lock_guard guard(mutex_);
+    lock_guard guard(mutex_);
     auto item = registry_.find(owner,id);
     if (!item) throw Error(404,"Запись не найдена");
-    return std::move(*item);
+    return move(*item);
 }
-std::vector<CheckRecord> Service::checks(const Id& owner, bool report, std::string_view filter,
-                                         bool newest, std::size_t offset) {
-    std::lock_guard guard(mutex_);
+
+// Показывает страницу реестра или сохранённого отчёта.
+vector<CheckRecord> Service::checks(const Id& owner, bool report, string_view filter,
+                                         bool newest, size_t offset) {
+    lock_guard guard(mutex_);
     return registry_.list(owner,report,filter,newest,offset);
 }
-std::size_t Service::make_report(const Id& owner, std::string_view filter) {
-    std::lock_guard guard(mutex_);
+
+// Формирует бинарный отчёт по выбранному фильтру.
+size_t Service::make_report(const Id& owner, string_view filter) {
+    lock_guard guard(mutex_);
     return registry_.export_report(owner,filter);
 }
-File Service::report(const Id& owner) {
-    std::lock_guard guard(mutex_);
-    return registry_.open_report(owner);
+
+// Возвращает сохранённые записи для просмотра отчёта.
+vector<CheckRecord> Service::report_records(const Id& owner) {
+    lock_guard guard(mutex_);
+    return registry_.report_records(owner);
 }
+
+// Открывает бинарный отчёт владельца.
+File Service::report(const Id& owner) {
+    lock_guard guard(mutex_);
+    return registry_.open_report(owner);
 }

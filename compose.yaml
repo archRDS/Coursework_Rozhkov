@@ -1,0 +1,54 @@
+services:
+  db:
+    image: postgres:18
+    network_mode: none
+    command: ["postgres", "-c", "listen_addresses="]
+    environment:
+      POSTGRES_PASSWORD: ${SS_POSTGRES_ADMIN_PASSWORD:?Set a private PostgreSQL admin password}
+      POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256 --auth-host=scram-sha-256
+      SS_POSTGRES_PASSWORD: ${SS_POSTGRES_PASSWORD:?Set a separate private application password}
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - postgres-socket:/var/run/postgresql
+      - ./deploy/create-app-role.sql:/docker-entrypoint-initdb.d/create-app-role.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "test \"$$(head -n 1 \"$$PGDATA/postmaster.pid\")\" = 1 && PGPASSWORD=\"$$SS_POSTGRES_PASSWORD\" psql -X -w -U securestorage_app -d securestorage -Atqc 'SELECT 1'"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: /var/run/postgresql
+      PGDATABASE: securestorage
+      PGUSER: securestorage_app
+      PGPASSWORD: ${SS_POSTGRES_PASSWORD:?Set a private application password}
+      PGSSLMODE: disable
+    volumes:
+      - postgres-socket:/var/run/postgresql
+      - vault-data:/vault
+      - vault-keys:/keys
+    ports:
+      - "127.0.0.1:8088:18088"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8088/"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  proxy:
+    image: nginx:stable-alpine
+    network_mode: service:app
+    depends_on:
+      app:
+        condition: service_healthy
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+
+volumes:
+  postgres-data:
+  postgres-socket:
+  vault-data:
+  vault-keys:

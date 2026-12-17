@@ -7,6 +7,13 @@ if not exist securestorage.exe (
     echo Put this launcher next to the SecureStorage executable and the web directory.
     goto failed
 )
+if not exist ".queries.sql" (
+    echo Put the private .queries.sql next to securestorage.exe.
+    goto failed
+)
+if not defined PGHOST goto db_environment
+if not defined PGDATABASE goto db_environment
+if not defined PGUSER goto db_environment
 set "PORT="
 for /f "delims=" %%P in ('powershell.exe -NoProfile -NonInteractive -Command "foreach ($p in @(8080..8090)+0) { $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $p); try { $listener.ExclusiveAddressUse = $true; $listener.Start(); $listener.LocalEndpoint.Port; break } catch [Net.Sockets.SocketException] {} finally { $listener.Stop() } }"') do set "PORT=%%P"
 if not defined PORT (
@@ -17,7 +24,7 @@ if not exist runtime (
     mkdir runtime
     if errorlevel 1 goto failed
 )
-if not exist runtime\data\meta.sqlite3 (
+if not exist runtime\keys\master.key (
     securestorage.exe init runtime\data runtime\keys\master.key
     if errorlevel 1 goto failed
 )
@@ -27,6 +34,9 @@ if errorlevel 1 goto failed
 if defined OLD_CP chcp %OLD_CP% >nul
 popd
 exit /b 0
+
+:db_environment
+echo Set PGHOST, PGDATABASE and PGUSER in the environment before launching.
 
 :failed
 if defined OLD_CP chcp %OLD_CP% >nul

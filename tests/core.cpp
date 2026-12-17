@@ -1,4 +1,5 @@
 #include "service.hpp"
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -6,21 +7,26 @@
 #include <sys/stat.h>
 #endif
 
-namespace {
-using namespace ss;
-void check(bool value, const char* problem) {
-    if (!value) throw std::runtime_error(problem);
+using namespace std;
+
+// Останавливает тест при несовпадении результата.
+static void check(bool value, const char* problem) {
+    if (!value) throw runtime_error(problem);
 }
-template<class Test> void expect_error(int status, Test test) {
+
+// Проверяет, что операция вернула ожидаемую ошибку.
+template<class Test> static void expect_error(int status, Test test) {
     try { test(); }
     catch (const Error& e) {
         if (e.status == status) return;
         throw;
     }
-    throw std::runtime_error("expected operation to fail");
+    throw runtime_error("expected operation to fail");
 }
-void modify_byte(const fs::path& path, std::streamoff offset) {
-    std::fstream file(path,std::ios::in|std::ios::out|std::ios::binary);
+
+// Меняет один байт в тестовом файле.
+static void modify_byte(const filesystem::path& path, streamoff offset) {
+    fstream file(path,ios::in|ios::out|ios::binary);
     file.seekg(offset);
     const int c = file.get();
     check(c != EOF,"missing byte");
@@ -29,30 +35,41 @@ void modify_byte(const fs::path& path, std::streamoff offset) {
     file.close();
     check(!file.fail(),"cannot modify fixture");
 }
+
+// Готовит отдельный каталог для тестовых данных.
 struct Fixture {
-    fs::path base = fs::temp_directory_path()/("securestorage-test-"+uuid(random_id()));
+    filesystem::path base = filesystem::temp_directory_path()/("securestorage-test-"+uuid(random_id()));
+
+    // Создаёт временный каталог для теста.
     Fixture() { private_directory(base); }
+
+    // Удаляет временные данные после теста.
     ~Fixture() {
-        std::error_code ignored;
-        fs::remove_all(base,ignored);
+        error_code ignored;
+        filesystem::remove_all(base,ignored);
     }
 };
-}
-int main() {
-    using namespace ss;
+
+// Проверяет основные сценарии ядра хранилища.
+int main(int argc, char** argv) {
 #ifndef _WIN32
     umask(0077);
 #endif
     try {
+        check(argc == 2,"query file path required");
+        const auto* database = getenv("PGDATABASE");
+        check(database && string_view(database).starts_with("ss_test_"),
+              "Use an empty PostgreSQL test database prefixed with ss_test_");
+        const auto queries = filesystem::path(argv[1]);
         Fixture fixture;
         const auto data = fixture.base/"data", key = fixture.base/"keys"/"master.key";
-        Service::initialize(data,key);
+        Service::initialize(data,key,queries);
         Id record_id{}, owner{}, entry_id{};
-        std::string password = "correct horse course";
-        std::string content(140000,'\0');
-        for (std::size_t i = 0; i < content.size(); ++i) content[i] = static_cast<char>(i % 253);
+        string password = "correct horse course";
+        string content(140000,'\0');
+        for (size_t i = 0; i < content.size(); ++i) content[i] = static_cast<char>(i % 253);
         {
-            Service service(data,key);
+            Service service(data,key,queries);
             service.register_user("Alice",password);
             service.register_user("Bob",password);
             expect_error(401,[&]{ service.login("alice","invalid password",""); });
@@ -72,12 +89,12 @@ int main() {
             }
             service.remove(owner,empty.id);
             const auto encrypted = data/"objects"/(uuid(record_id)+".enc");
-            check(fs::file_size(encrypted) == content.size()+76,"binary format size");
+            check(filesystem::file_size(encrypted) == content.size()+76,"binary format size");
             expect_error(404,[&]{ service.download(bob.identity.owner,record_id); });
             expect_error(404,[&]{ service.remove(bob.identity.owner,record_id); });
             {
                 auto ready = service.download(owner,record_id);
-                std::string found(content.size(),'\0');
+                string found(content.size(),'\0');
                 ready.file.exact({reinterpret_cast<Byte*>(found.data()),found.size()});
                 check(found == content,"binary download");
             }
@@ -92,7 +109,9 @@ int main() {
             service.edit_check(owner,entry.id,"проверено повторно");
             check(service.make_report(owner,"VERIFIED")==1,"derived report written");
             check(service.checks(owner,true,"",true,0).front().note=="проверено повторно","derived report read");
-            const auto damaged = [&](std::streamoff offset) {
+
+            // Проверяет реакцию на повреждение и восстанавливает тестовый файл.
+            const auto damaged = [&](streamoff offset) {
                 modify_byte(encrypted,offset);
                 check(service.verify(owner,record_id).integrity == "CORRUPTED","damage detection");
                 expect_error(409,[&]{ service.download(owner,record_id); });
@@ -101,21 +120,21 @@ int main() {
             };
             damaged(61); // Ciphertext.
             damaged(8);  // Authenticated owner field.
-            damaged(static_cast<std::streamoff>(content.size()+75)); // Tag.
+            damaged(static_cast<streamoff>(content.size()+75)); // Tag.
             check(!service.audits(owner,0).empty(),"audit events recorded");
             service.logout(alice.token,owner);
             expect_error(401,[&]{ service.authenticate(alice.token); });
         }
         {
-            Service service(data,key);
+            Service service(data,key,queries);
             check(service.verify_all(owner).front().integrity == "VERIFIED","persisted data");
-            service.edit_check(owner,entry_id,std::nullopt);
+            service.edit_check(owner,entry_id,nullopt);
             check(service.checks(owner,false,"",true,0).empty(),"registry record removed");
             check(service.checks(owner,true,"",true,0).size()==1,"derived report remains independent");
             service.remove(owner,record_id);
             check(service.list(owner,{}).empty(),"no file left in catalog");
         }
-        std::cout << "Core scenarios passed\n";
+        cout << "Core scenarios passed\n";
         return 0;
-    } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
+    } catch (const exception& e) { cerr << e.what() << '\n'; return 1; }
 }

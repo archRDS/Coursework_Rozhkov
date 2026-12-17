@@ -1,4 +1,5 @@
 "use strict";
+// Находит элемент страницы по идентификатору.
 const $ = id => document.getElementById(id);
 const statusText = {
   UNVERIFIED: "Не проверен", VERIFIED: "Целостность подтверждена", CORRUPTED: "Повреждён",
@@ -19,18 +20,21 @@ const emptyText = {
   events: "В журнале пока нет событий."
 };
 
+// Показывает сообщение или ошибку.
 function notify(text = "", error = false) {
   const id = $("account").hidden ? "authMessage" : "message";
   $(id).textContent = text;
   $(id).dataset.kind = error ? "error" : "";
 }
 
+// Переключает формы входа и регистрации.
 function authScreen(register, focus = true) {
   $("signIn").hidden = register;
   $("signUp").hidden = !register;
   if (focus) $(register ? "register" : "login").elements.login.focus();
 }
 
+// Открывает выбранный раздел кабинета.
 function showPanel(panel, focus = false) {
   for (const button of navigation) {
     const active = button.dataset.panel === panel;
@@ -41,6 +45,7 @@ function showPanel(panel, focus = false) {
   if (focus) $(panel).querySelector("h1").focus();
 }
 
+// Переключает экран авторизации и личный кабинет.
 function visibility(user) {
   csrf = user?.csrf_token ?? "";
   $("user").textContent = user?.login ?? "";
@@ -55,6 +60,7 @@ function visibility(user) {
     for (const key of Object.keys(offset)) offset[key] = 0;
   }
 }
+// Отправляет запрос к серверу и читает ответ.
 async function api(path, method = "GET", value) {
   const headers = {};
   let body;
@@ -73,6 +79,7 @@ async function api(path, method = "GET", value) {
   }
   return reply.status === 204 ? null : reply.json();
 }
+// Подключает обработчик события и выводит ошибки.
 function bind(node, event, task) {
   node.addEventListener(event, async e => {
     e.preventDefault();
@@ -88,6 +95,7 @@ function bind(node, event, task) {
     }
   });
 }
+// Создаёт кнопку с заданным действием.
 function action(text, callback, danger = false) {
   const b = document.createElement("button");
   b.type = "button";
@@ -96,6 +104,7 @@ function action(text, callback, danger = false) {
   bind(b, "click", callback);
   return b;
 }
+// Заполняет таблицу данными.
 function table(target, columns, rows, columnClasses = []) {
   target.replaceChildren();
   if (!rows.length) {
@@ -107,6 +116,7 @@ function table(target, columns, rows, columnClasses = []) {
     return;
   }
   target.tabIndex = 0;
+  // Заполняет таблицу данными.
   const table = document.createElement("table");
   const header = table.createTHead().insertRow();
   for (const column of columns) {
@@ -127,12 +137,14 @@ function table(target, columns, rows, columnClasses = []) {
   }
   target.append(table);
 }
+// Собирает кнопки действий в один блок.
 function actions(...nodes) {
   const group = document.createElement("div");
   group.className = "row-actions";
   group.append(...nodes);
   return group;
 }
+// Преобразует код состояния в подпись для пользователя.
 function status(state) {
   const badge = document.createElement("span");
   badge.className = "status";
@@ -140,7 +152,9 @@ function status(state) {
   badge.textContent = statusText[state] ?? outcomes[state] ?? state;
   return badge;
 }
+// Показывает дату в местном времени.
 const time = seconds => seconds ? new Date(seconds * 1000).toLocaleString("ru-RU") : "—";
+// Создаёт кнопки действий для одного файла.
 function fileButtons(file) {
   const base = "/api/files/" + file.id;
   const download = document.createElement("a");
@@ -179,6 +193,7 @@ function fileButtons(file) {
   }));
   return actions(...buttons);
 }
+// Загружает текущую страницу списка файлов.
 async function refreshFiles() {
   const filter = new FormData($("filter"));
   const q = new URLSearchParams(filter);
@@ -195,6 +210,7 @@ async function refreshFiles() {
   $("filePrev").hidden = offset.files === 0;
   $("fileNext").hidden = page.next_offset === undefined || page.next_offset >= 1000;
 }
+// Показывает полученные записи проверок.
 function showChecks(items, readOnly) {
   table($("registry"), ["Идентификатор", "Файл", "Проверен в", "Результат", "Примечание", "Действия"],
     items.map(row => [row.id, row.file, time(row.checked_at), status(row.status), row.note, readOnly ? "—" : actions(
@@ -213,6 +229,7 @@ function showChecks(items, readOnly) {
       }, true)
     )]), ["identifier", "identifier", "date"]);
 }
+// Загружает записи реестра с текущим фильтром.
 async function refreshRegistry() {
   const query = new URLSearchParams(new FormData($("registryFilter")));
   query.set("offset", offset.registry);
@@ -221,6 +238,43 @@ async function refreshRegistry() {
   $("registryPrev").hidden = offset.registry === 0;
   $("registryNext").hidden = page.next_offset === undefined || page.next_offset >= 1000;
 }
+// Открывает PDF сохранённого отчёта в отдельной вкладке.
+async function openReportPdf() {
+  const tab = window.open("about:blank", "_blank");
+  if (!tab) throw new Error("Разрешите открывать новые вкладки для Secure Storage.");
+  tab.opener = null;
+  tab.document.title = "Подготовка PDF-отчёта";
+  tab.document.body.textContent = "Подготавливаем PDF-отчёт…";
+  const session = csrf;
+  let url;
+  try {
+    const [{ items }, { createReportPdf }] = await Promise.all([
+      api("/api/report/preview"), import("/report-pdf.js")
+    ]);
+    if (tab.closed || csrf !== session) return;
+    const rows = items.map(row => [
+      row.id, row.file, time(row.checked_at), statusText[row.status] ?? row.status, row.note || "—"
+    ]);
+    const pdf = await createReportPdf(rows);
+    if (tab.closed || csrf !== session) return;
+    url = URL.createObjectURL(pdf);
+    tab.location.replace(url);
+    const cleanup = window.setInterval(() => {
+      if (tab.closed) {
+        URL.revokeObjectURL(url);
+        window.clearInterval(cleanup);
+      }
+    }, 2000);
+    return "PDF-отчёт открыт в новой вкладке.";
+  } catch (error) {
+    if (url) URL.revokeObjectURL(url);
+    tab.close();
+    throw error;
+  } finally {
+    if (!url && !tab.closed) tab.close();
+  }
+}
+// Загружает страницу журнала действий.
 async function refreshAudit() {
   const page = await api("/api/audit?offset=" + offset.audit);
   table($("events"), ["Время", "Событие", "Результат", "Файл"],
@@ -229,6 +283,7 @@ async function refreshAudit() {
   $("auditPrev").hidden = offset.audit === 0;
   $("auditNext").hidden = page.next_offset === undefined || page.next_offset >= 10000;
 }
+// Открывает кабинет и загружает его данные.
 async function openAccount(user, focus = false) {
   visibility(user);
   showPanel("filesPanel", focus);
@@ -301,6 +356,7 @@ bind($("report"), "click", async () => {
   await refreshRegistry();
   return "Записей в отчёте: " + result.count;
 });
+bind($("previewReport"), "click", openReportPdf);
 bind($("audit"), "click", async () => { offset.audit = 0; await refreshAudit(); });
 for (const [prefix, key, refresh] of [
   ["file", "files", refreshFiles], ["registry", "registry", refreshRegistry], ["audit", "audit", refreshAudit]

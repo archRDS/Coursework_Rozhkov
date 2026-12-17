@@ -1,0 +1,4 @@
+\getenv app_password SS_POSTGRES_PASSWORD
+CREATE ROLE securestorage_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD :'app_password';
+CREATE DATABASE securestorage OWNER securestorage_app ENCODING 'UTF8';
+REVOKE CONNECT ON DATABASE securestorage FROM PUBLIC;

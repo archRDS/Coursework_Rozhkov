@@ -15,14 +15,16 @@
 #include <unistd.h>
 #endif
 
-namespace ss {
-namespace {
-[[noreturn]] void disk_error() {
+using namespace std;
+
+// Сообщает об ошибке работы с диском.
+[[noreturn]] static void disk_error() {
     if (errno == ENOSPC) throw IoError(507, "Недостаточно места на диске");
     throw IoError(500, "Ошибка файловой операции");
 }
 #ifdef _WIN32
-std::FILE* open_file(const fs::path& path, bool create) {
+// Открывает обычный файл с проверкой типа и прав доступа.
+static FILE* open_file(const filesystem::path& path, bool create) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | (create ? GENERIC_WRITE : 0),
         FILE_SHARE_READ, nullptr, create ? CREATE_NEW : OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
@@ -47,7 +49,8 @@ std::FILE* open_file(const fs::path& path, bool create) {
     return file;
 }
 #else
-std::FILE* open_file(const fs::path& path, bool create) {
+// Открывает обычный файл с проверкой типа и прав доступа.
+static FILE* open_file(const filesystem::path& path, bool create) {
     const int flags = create ? O_RDWR | O_CREAT | O_EXCL : O_RDONLY;
     const int fd = ::open(path.c_str(), flags | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
     if (fd < 0) {
@@ -65,11 +68,17 @@ std::FILE* open_file(const fs::path& path, bool create) {
     return file;
 }
 #endif
-}
-File::File(std::FILE* file) : file_(file, std::fclose) { if (!file) disk_error(); }
-File File::create(const fs::path& p) { return File(open_file(p, true)); }
-File File::open(const fs::path& p) { return File(open_file(p, false)); }
-File File::scratch(const fs::path& directory) {
+// Принимает открытый файл под управление.
+File::File(FILE* file) : file_(file, fclose) { if (!file) disk_error(); }
+
+// Создаёт новый файл.
+File File::create(const filesystem::path& p) { return File(open_file(p, true)); }
+
+// Открывает существующий файл для чтения.
+File File::open(const filesystem::path& p) { return File(open_file(p, false)); }
+
+// Создаёт временный файл, который удаляется автоматически.
+File File::scratch(const filesystem::path& directory) {
 #ifdef _WIN32
     auto path = directory / (uuid(random_id()) + ".tmp");
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0,
@@ -79,47 +88,60 @@ File File::scratch(const fs::path& directory) {
     if (fd < 0) { CloseHandle(h); disk_error(); }
     auto* file = _fdopen(fd, "w+b");
     if (!file) { _close(fd); disk_error(); }
+
+    // Принимает открытый файл под управление.
     return File(file);
 #else
-    auto pattern = (directory / "download-XXXXXX").string();
-    int fd = mkostemp(pattern.data(), O_CLOEXEC);
-    if (fd < 0) disk_error();
-    if (::unlink(pattern.c_str()) != 0) { ::close(fd); disk_error(); }
-    auto* file = fdopen(fd, "w+b");
-    if (!file) { ::close(fd); disk_error(); }
-    return File(file);
+    auto path = directory / ("download-" + uuid(random_id()));
+    auto file = File::create(path);
+    if (::unlink(path.c_str()) != 0) disk_error();
+    return file;
 #endif
 }
-std::size_t File::read(std::span<Byte> b) {
-    auto n = std::fread(b.data(), 1, b.size(), file_.get());
-    if (n != b.size() && std::ferror(file_.get())) disk_error();
+
+// Читает данные и возвращает число прочитанных байт.
+size_t File::read(span<Byte> b) {
+    auto n = fread(b.data(), 1, b.size(), file_.get());
+    if (n != b.size() && ferror(file_.get())) disk_error();
     return n;
 }
-void File::exact(std::span<Byte> b) {
+
+// Читает ровно столько байт, сколько ожидает вызывающий код.
+void File::exact(span<Byte> b) {
     if (read(b) != b.size()) throw Error(409, "Файл усечён");
 }
-void File::write(std::span<const Byte> b) {
-    if (!b.empty() && std::fwrite(b.data(), 1, b.size(), file_.get()) != b.size()) disk_error();
+
+// Записывает переданный блок байт.
+void File::write(span<const Byte> b) {
+    if (!b.empty() && fwrite(b.data(), 1, b.size(), file_.get()) != b.size()) disk_error();
 }
-void File::seek(std::uint64_t offset) {
+
+// Перемещает позицию чтения или записи.
+void File::seek(uint64_t offset) {
 #ifdef _WIN32
-    if (_fseeki64(file_.get(), static_cast<std::int64_t>(offset), SEEK_SET) != 0) disk_error();
+    if (_fseeki64(file_.get(), static_cast<int64_t>(offset), SEEK_SET) != 0) disk_error();
 #else
     if (fseeko(file_.get(), static_cast<off_t>(offset), SEEK_SET) != 0) disk_error();
 #endif
 }
+
+// Сбрасывает буферы файла на диск.
 void File::sync() {
-    if (std::fflush(file_.get()) != 0) disk_error();
+    if (fflush(file_.get()) != 0) disk_error();
 #ifdef _WIN32
     if (_commit(_fileno(file_.get())) != 0) disk_error();
 #else
     if (fsync(fileno(file_.get())) != 0) disk_error();
 #endif
 }
+
+// Закрывает файл с проверкой ошибок.
 void File::close() {
-    if (file_ && std::fclose(file_.release()) != 0) disk_error();
+    if (file_ && fclose(file_.release()) != 0) disk_error();
 }
-void private_directory(const fs::path& path) {
+
+// Создаёт закрытый каталог и проверяет его тип.
+void private_directory(const filesystem::path& path) {
 #ifdef _WIN32
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -141,19 +163,25 @@ void private_directory(const fs::path& path) {
         throw Error(500, "Каталог данных должен принадлежать процессу и иметь права 0700");
 #endif
 }
-void sync_directory(const fs::path& path) {
+
+// Сохраняет изменения каталога там, где это требуется.
+void sync_directory(const filesystem::path& path) {
 #ifndef _WIN32
     const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) disk_error();
     const auto result = fsync(fd);
     const auto saved = errno;
+
+    // Закрывает файл с проверкой ошибок.
     ::close(fd);
     if (result != 0) { errno = saved; disk_error(); }
 #else
     (void)path;
 #endif
 }
-void publish(const fs::path& stage, const fs::path& dest) {
+
+// Переносит готовый файл на постоянное место без перезаписи.
+void publish(const filesystem::path& stage, const filesystem::path& dest) {
 #ifdef _WIN32
     if (!MoveFileExW(stage.c_str(), dest.c_str(), MOVEFILE_WRITE_THROUGH))
         throw Error(500, "Не удалось опубликовать файл");
@@ -164,7 +192,9 @@ void publish(const fs::path& stage, const fs::path& dest) {
     sync_directory(dest.parent_path());
 #endif
 }
-void replace_file(const fs::path& stage, const fs::path& dest) {
+
+// Атомарно заменяет существующий файл.
+void replace_file(const filesystem::path& stage, const filesystem::path& dest) {
 #ifdef _WIN32
     if (!MoveFileExW(stage.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         throw Error(500, "Не удалось заменить бинарный реестр");
@@ -173,17 +203,23 @@ void replace_file(const fs::path& stage, const fs::path& dest) {
     sync_directory(dest.parent_path());
 #endif
 }
-void erase_file(const fs::path& path) {
-    std::error_code error;
-    fs::remove(path, error);
+
+// Удаляет файл и сохраняет изменение каталога.
+void erase_file(const filesystem::path& path) {
+    error_code error;
+    filesystem::remove(path, error);
     if (error) throw Error(500, "Не удалось удалить файл");
     sync_directory(path.parent_path());
 }
-std::string path_utf8(const fs::path& path) {
+
+// Возвращает путь в кодировке UTF-8.
+string path_utf8(const filesystem::path& path) {
     auto bytes = path.u8string();
     return {bytes.begin(), bytes.end()};
 }
-ProcessLock::ProcessLock(const fs::path& path) {
+
+// Захватывает блокировку каталога.
+ProcessLock::ProcessLock(const filesystem::path& path) {
 #ifdef _WIN32
     auto h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
                         FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -193,7 +229,7 @@ ProcessLock::ProcessLock(const fs::path& path) {
         CloseHandle(h);
         throw Error(500, "Недопустимый файл блокировки");
     }
-    handle_ = reinterpret_cast<std::intptr_t>(h);
+    handle_ = reinterpret_cast<intptr_t>(h);
 #else
     int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) disk_error();
@@ -204,11 +240,13 @@ ProcessLock::ProcessLock(const fs::path& path) {
     handle_ = fd;
 #endif
 }
+
+// Освобождает блокировку каталога.
 ProcessLock::~ProcessLock() {
 #ifdef _WIN32
     CloseHandle(reinterpret_cast<HANDLE>(handle_));
 #else
+    // Закрывает файл с проверкой ошибок.
     ::close(static_cast<int>(handle_));
 #endif
-}
 }

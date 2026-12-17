@@ -3,6 +3,12 @@
 /data/
 /runtime/
 /keys/
+.queries.sql
+.env
+.env.*
+!.env.example
+pgpass.conf
+.pgpass
 *.sqlite3*
 *.enc
 *.part
