@@ -9,7 +9,6 @@
 !.env.example
 pgpass.conf
 .pgpass
-*.sqlite3*
 *.enc
 *.part
 *.key

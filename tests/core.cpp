@@ -63,6 +63,11 @@ int main(int argc, char** argv) {
         const auto queries = filesystem::path(argv[1]);
         Fixture fixture;
         const auto data = fixture.base/"data", key = fixture.base/"keys"/"master.key";
+        const auto occupied = fixture.base/"occupied";
+        private_directory(occupied);
+        File::create(occupied/"existing.bin").close();
+        expect_error(409,[&]{ Service::initialize(occupied,key,queries); });
+        check(filesystem::exists(occupied/"existing.bin") && !filesystem::exists(key),"occupied directory preserved");
         Service::initialize(data,key,queries);
         Id record_id{}, owner{}, entry_id{};
         string password = "correct horse course";

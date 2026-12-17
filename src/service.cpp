@@ -105,8 +105,10 @@ void Service::initialize(const filesystem::path& data, const filesystem::path& k
     private_directory(key.parent_path());
     validate_key_location(root, key);
     ProcessLock lock(root / "instance.lock");
-    if (filesystem::exists(root / "meta.sqlite3") || filesystem::exists(root / "objects"))
-        throw Error(409, "Каталог уже содержит хранилище. Для SQLite используйте перенос в PostgreSQL");
+    for (const auto& entry : filesystem::directory_iterator(root)) {
+        if (entry.path().filename() != "instance.lock")
+            throw Error(409, "Для нового хранилища нужен пустой каталог данных");
+    }
     Db db(query_file);
     if (db.initialized()) throw Error(409, "Эта база PostgreSQL уже содержит хранилище");
     Crypto::init_key(key);
